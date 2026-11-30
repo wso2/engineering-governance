@@ -486,6 +486,7 @@ dependencies:
         allowed_scopes:
           - wso2cloud
           - api-platform
+          - agent-manager
 
   - module: github.com/aws/aws-sdk-go-v2/config
     versions:
@@ -500,6 +501,7 @@ dependencies:
         allowed_scopes:
           - wso2cloud
           - api-platform
+          - agent-manager
 
   - module: github.com/aws/aws-sdk-go-v2/service/acm
     versions:
@@ -519,12 +521,31 @@ dependencies:
         allowed_scopes:
           - api-platform
 
+  - module: github.com/aws/aws-sdk-go-v2/service/bedrockagent
+    versions:
+      - version: ">=v1.70.0"
+        allowed_scopes:
+          - agent-manager
+
+  - module: github.com/aws/aws-sdk-go-v2/service/bedrockagentcorecontrol
+    versions:
+      - version: ">=v1.78.1"
+        allowed_scopes:
+          - agent-manager
+
+  - module: github.com/aws/aws-sdk-go-v2/service/agentregistrycontrol
+    versions:
+      - version: ">=v1.9.1"
+        allowed_scopes:
+          - agent-manager
+
   - module: github.com/aws/aws-sdk-go-v2/service/sts
     versions:
       - version: ">=v1.44.0"
         allowed_scopes:
           - api-platform
           - wso2cloud
+          - agent-manager
 
   - module: github.com/aws/aws-sdk-go-v2/service/marketplaceagreement
     versions:
@@ -550,17 +571,25 @@ dependencies:
         allowed_scopes:
           - wso2cloud
 
+  - module: github.com/aws/smithy-go
+    versions:
+      - version: ">=v1.28.8"
+        allowed_scopes:
+          - agent-manager
+
   - module: github.com/Azure/azure-sdk-for-go/sdk/azcore
     versions:
       - version: ">=v1.24.0"
         allowed_scopes:
           - api-platform
+          - agent-manager
 
   - module: github.com/Azure/azure-sdk-for-go/sdk/azidentity
     versions:
       - version: ">=v1.15.0"
         allowed_scopes:
           - api-platform
+          - agent-manager
 
   - module: github.com/cloudevents/sdk-go/v2
     versions:
@@ -829,6 +858,7 @@ dependencies:
       - version: ">=v0.38.0"
         allowed_scopes:
           - wso2-cli
+          - agent-manager
 
   - module: golang.org/x/sys
     versions:
