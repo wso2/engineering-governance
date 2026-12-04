@@ -1,6 +1,8 @@
 #!/bin/bash
 
 set -euo pipefail
+# Disable globbing so unquoted module names from the PR never expand to file names
+set -f
 
 YQ_VERSION="v4.44.3"
 if ! command -v yq >/dev/null 2>&1; then
@@ -108,6 +110,13 @@ check_single_constraint() {
     esac
 }
 
+# Pass the module name via strenv, never inside the yq expression.
+registry_query() {
+    local module=$1
+    local query=$2
+    MODULE_NAME="$module" yq eval ".dependencies[] | select(.module == strenv(MODULE_NAME)) | ${query}" "$APPROVED_LIST"
+}
+
 INTERNAL_MODULES=""
 while IFS= read -r gomod_file; do
     module_path=$(git show "$HEAD_SHA:$gomod_file" 2>/dev/null | awk '$1=="module" {print $2; exit}')
@@ -180,7 +189,7 @@ for GO_MOD in $CHANGED_GO_MODS; do
 
         echo "NEW: $MODULE $VERSION" | tee -a /tmp/new_deps.txt
 
-        APPROVED_VERSIONS=$(yq eval ".dependencies[] | select(.module == \"$MODULE\") | .versions[].version" "$APPROVED_LIST" 2>/dev/null || echo "")
+        APPROVED_VERSIONS=$(registry_query "$MODULE" '.versions[].version' 2>/dev/null || echo "")
 
         if [ -z "$APPROVED_VERSIONS" ]; then
             echo "  ❌ NOT APPROVED: Module not in approved list" | tee -a /tmp/unapproved_deps.txt
@@ -189,13 +198,13 @@ for GO_MOD in $CHANGED_GO_MODS; do
         else
             MATCH_FOUND=false
 
-            VERSION_COUNT=$(yq eval ".dependencies[] | select(.module == \"$MODULE\") | .versions | length" "$APPROVED_LIST" 2>/dev/null || echo "0")
+            VERSION_COUNT=$(registry_query "$MODULE" '.versions | length' 2>/dev/null || echo "0")
 
             for ((i=0; i<VERSION_COUNT; i++)); do
-                CONSTRAINT=$(yq eval ".dependencies[] | select(.module == \"$MODULE\") | .versions[$i].version" "$APPROVED_LIST" 2>/dev/null)
+                CONSTRAINT=$(registry_query "$MODULE" ".versions[$i].version" 2>/dev/null)
 
                 if check_version_constraint "$VERSION" "$CONSTRAINT"; then
-                    ALLOWED_SCOPES=$(yq eval ".dependencies[] | select(.module == \"$MODULE\") | .versions[$i].allowed_scopes[]" "$APPROVED_LIST" 2>/dev/null || echo "")
+                    ALLOWED_SCOPES=$(registry_query "$MODULE" ".versions[$i].allowed_scopes[]" 2>/dev/null || echo "")
 
                     if printf '%s\n' "$ALLOWED_SCOPES" | grep -Fxq '*' || \
                        printf '%s\n' "$ALLOWED_SCOPES" | grep -Fxq "$REQUIRED_SCOPE"; then
@@ -237,7 +246,7 @@ for GO_MOD in $CHANGED_GO_MODS; do
 
             echo "UPDATED: $MODULE $OLD_VERSION -> $NEW_VERSION" | tee -a /tmp/updated_deps.txt
 
-            APPROVED_VERSIONS=$(yq eval ".dependencies[] | select(.module == \"$MODULE\") | .versions[].version" "$APPROVED_LIST" 2>/dev/null || echo "")
+            APPROVED_VERSIONS=$(registry_query "$MODULE" '.versions[].version' 2>/dev/null || echo "")
 
             if [ -z "$APPROVED_VERSIONS" ]; then
                 echo "  ❌ NOT APPROVED: Module not in approved list"
@@ -246,13 +255,13 @@ for GO_MOD in $CHANGED_GO_MODS; do
             else
                 MATCH_FOUND=false
 
-                VERSION_COUNT=$(yq eval ".dependencies[] | select(.module == \"$MODULE\") | .versions | length" "$APPROVED_LIST" 2>/dev/null || echo "0")
+                VERSION_COUNT=$(registry_query "$MODULE" '.versions | length' 2>/dev/null || echo "0")
 
                 for ((i=0; i<VERSION_COUNT; i++)); do
-                    CONSTRAINT=$(yq eval ".dependencies[] | select(.module == \"$MODULE\") | .versions[$i].version" "$APPROVED_LIST" 2>/dev/null)
+                    CONSTRAINT=$(registry_query "$MODULE" ".versions[$i].version" 2>/dev/null)
 
                     if check_version_constraint "$NEW_VERSION" "$CONSTRAINT"; then
-                        ALLOWED_SCOPES=$(yq eval ".dependencies[] | select(.module == \"$MODULE\") | .versions[$i].allowed_scopes[]" "$APPROVED_LIST" 2>/dev/null || echo "")
+                        ALLOWED_SCOPES=$(registry_query "$MODULE" ".versions[$i].allowed_scopes[]" 2>/dev/null || echo "")
 
                         if printf '%s\n' "$ALLOWED_SCOPES" | grep -Fxq '*' || \
                            printf '%s\n' "$ALLOWED_SCOPES" | grep -Fxq "$REQUIRED_SCOPE"; then
