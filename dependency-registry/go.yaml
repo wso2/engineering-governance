@@ -239,6 +239,12 @@ dependencies:
         allowed_scopes:
           - "*"
 
+  - module: github.com/theory/jsonpath
+    versions:
+      - version: ">=v0.13.1"
+        allowed_scopes:
+          - "api-platform"
+
   - module: gopkg.in/yaml.v3
     versions:
       - version: ">=v3.0.1"
