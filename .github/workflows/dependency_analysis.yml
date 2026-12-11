@@ -1,41 +1,80 @@
 name: Claude Code • Dependency Analysis
 
+# A maintainer starts this for a dependency registry PR after reviewing it. The workflow
+# always runs from the default branch and reads the PR through the GitHub API; the PR's
+# code is never checked out. The agent runs in a read-only job, and a second job posts
+# its report as a PR comment.
 on:
-  pull_request_target:
-    types: [opened, synchronize, reopened]
-    paths: 
-      - 'dependency-registry/go.yaml'
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: Number of the PR that changes dependency-registry/go.yaml
+        required: true
+        type: number
 
 permissions: {}
 
+# Each run is paid, so a new run for the same PR replaces one in progress.
+concurrency:
+  group: ${{ github.workflow }}-${{ inputs.pr_number }}
+  cancel-in-progress: true
+
 jobs:
   analyze-dependencies:
+    name: Analyze Dependencies
+    # The system prompt and this workflow must come from the default branch.
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions:
-      pull-requests: write
       contents: read
+      pull-requests: read
+    outputs:
+      head_sha: ${{ steps.check_pr.outputs.head_sha }}
     steps:
-      - name: Checkout repository base (for trusted system prompt)
+      - name: Check the PR
+        id: check_pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+        run: |
+          set -euo pipefail
+          pr=$(gh pr view "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --json state,headRefOid,files)
+          if [ "$(jq -r .state <<< "$pr")" != "OPEN" ]; then
+            echo "::error::PR #$PR_NUMBER is not open."
+            exit 1
+          fi
+          if ! jq -e '.files[] | select(.path == "dependency-registry/go.yaml")' <<< "$pr" > /dev/null; then
+            echo "::error::PR #$PR_NUMBER doesn't change dependency-registry/go.yaml."
+            exit 1
+          fi
+          echo "head_sha=$(jq -r .headRefOid <<< "$pr")" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout repository (for the trusted system prompt)
         uses: actions/checkout@v5
         with:
-          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
 
       - name: Prepare system prompt with environment variables
-        id: prepare_prompt
+        env:
+          PR_NUMBER: ${{ inputs.pr_number }}
+          REPOSITORY: ${{ github.repository }}
         run: |
           if ! command -v envsubst &> /dev/null; then
             sudo apt-get update && sudo apt-get install -y gettext-base
           fi
 
-          export PR_NUMBER="${{ github.event.pull_request.number }}"
-          export REPOSITORY="${{ github.repository }}"
+          SYSTEM_PROMPT=$(envsubst < "$GITHUB_WORKSPACE/.github/claude/system_prompt.txt")
 
-          SYSTEM_PROMPT=$(envsubst < ${{ github.workspace }}/.github/claude/system_prompt.txt)
+          delimiter="EOF_$(openssl rand -hex 16)"
+          {
+            echo "SYSTEM_PROMPT<<$delimiter"
+            echo "$SYSTEM_PROMPT"
+            echo "$delimiter"
+          } >> "$GITHUB_ENV"
 
-          echo "SYSTEM_PROMPT<<EOF" >> $GITHUB_ENV
-          echo "$SYSTEM_PROMPT" >> $GITHUB_ENV
-          echo "EOF" >> $GITHUB_ENV
-
+      # The agent reads the PR, go.yaml and web pages, any of which can carry a prompt
+      # injection, so it has no file access and fetches only from the sites the prompt uses.
       - name: Run Claude Dependency Analysis
         id: run_claude
         uses: anthropics/claude-code-action@v1
@@ -46,12 +85,12 @@ jobs:
           track_progress: false
           use_sticky_comment: false
           claude_args: |
-            --allowedTools "WebFetch,WebSearch,mcp__github__get_pull_request,mcp__github__get_file_contents,Read"
+            --allowedTools "mcp__github__get_pull_request,mcp__github__get_file_contents,WebSearch,WebFetch(domain:pkg.go.dev),WebFetch(domain:osv.dev),WebFetch(domain:api.osv.dev),WebFetch(domain:deps.dev),WebFetch(domain:api.deps.dev),WebFetch(domain:nvd.nist.gov),WebFetch(domain:www.apache.org),WebFetch(domain:github.com),WebFetch(domain:raw.githubusercontent.com),WebFetch(domain:gitlab.com),WebFetch(domain:bitbucket.org)"
             --model claude-haiku-4-5-20251001
 
       - name: Extract analysis report from agent output
         id: extract_report
-        if: always()
+        if: ${{ !cancelled() && steps.check_pr.outcome == 'success' }}
         env:
           EXECUTION_FILE: ${{ steps.run_claude.outputs.execution_file }}
         run: |
@@ -89,25 +128,40 @@ jobs:
           fi
 
           echo "artifact_dir=$ARTIFACT_DIR" >> "$GITHUB_OUTPUT"
-          echo "report_path=$ARTIFACT_DIR/dependency-report.md" >> "$GITHUB_OUTPUT"
 
       - name: Save analysis report as artifact
-        if: always()
+        if: ${{ !cancelled() && steps.extract_report.outcome == 'success' }}
         uses: actions/upload-artifact@v4
         with:
-          name: dependency-analysis-report-pr-${{ github.event.pull_request.number }}
+          name: dependency-analysis-report-pr-${{ inputs.pr_number }}
           path: ${{ steps.extract_report.outputs.artifact_dir }}
           retention-days: 1
           if-no-files-found: warn
 
+  post-report:
+    name: Post Report
+    needs: analyze-dependencies
+    # Posts the report, or the failure notice, whenever the PR check passed and the run wasn't replaced by a newer one.
+    if: ${{ !cancelled() && needs.analyze-dependencies.outputs.head_sha != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: write
+    steps:
+      - name: Download analysis report
+        uses: actions/download-artifact@v4
+        with:
+          name: dependency-analysis-report-pr-${{ inputs.pr_number }}
+          path: report
+
       - name: Post analysis report as PR comment
-        if: always()
         env:
           GH_TOKEN: ${{ github.token }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          REPOSITORY: ${{ github.repository }}
-          REPORT_PATH: ${{ steps.extract_report.outputs.report_path }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+          HEAD_SHA: ${{ needs.analyze-dependencies.outputs.head_sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
-
-          gh pr comment "$PR_NUMBER" --repo "$REPOSITORY" --body-file "$REPORT_PATH"
+          # Later pushes aren't analysed until a maintainer runs this again, so say which commit was.
+          printf '\n\n---\n*Analysed at commit %s by [this run](%s).*\n' "$HEAD_SHA" "$RUN_URL" >> report/dependency-report.md
+          gh pr comment "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --body-file report/dependency-report.md
