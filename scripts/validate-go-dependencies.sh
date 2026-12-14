@@ -23,6 +23,14 @@ if [ "$#" -ne 4 ] || [ -z "$BASE_SHA" ] || [ -z "$HEAD_SHA" ] || [ -z "$APPROVED
   exit 2
 fi
 
+# Fail rather than report "no go.mod files modified" when a commit can't be read.
+for sha in "$BASE_SHA" "$HEAD_SHA"; do
+  if ! git cat-file -e "$sha^{commit}" 2>/dev/null; then
+    echo "Commit $sha is not available, so go.mod changes can't be validated." >&2
+    exit 2
+  fi
+done
+
 if [ ! -s "$APPROVED_LIST" ]; then
   echo "Approved dependency registry not found or empty: $APPROVED_LIST" >&2
   exit 2
@@ -117,13 +125,73 @@ registry_query() {
     MODULE_NAME="$module" yq eval ".dependencies[] | select(.module == strenv(MODULE_NAME)) | ${query}" "$APPROVED_LIST"
 }
 
+# Prints the module and version that each replace directive points to, so a replacement is
+# validated like a require. A replacement with no version is a local directory and is skipped.
+extract_replace_targets() {
+    awk '
+      function target(line,   t, n) {
+        sub(/\/\/.*/, "", line)
+        if (index(line, "=>") == 0) return
+        n = split(substr(line, index(line, "=>") + 2), t, " ")
+        if (n >= 2) print t[1], t[2]
+      }
+      $1=="replace" && $2=="(" { in_replace=1; next }
+      in_replace && $1==")"    { in_replace=0; next }
+      $1=="replace"            { target($0); next }
+      in_replace               { target($0) }
+    ' "$1"
+}
+
+# Prints every "module version" pair a go.mod uses directly: its direct requirements and its
+# replace targets. A module can appear at more than one version, for example when a versioned
+# replace no longer matches its requirement, so each pair is kept and validated.
+#
+# A requirement is indirect the way Go reads it: its comment is "indirect" or starts with
+# "indirect;". Any other comment, such as "// indirect see issue", leaves it direct.
+extract_deps() {
+    {
+        extract_replace_targets "$1"
+        awk '
+          function is_indirect(line,   c, s) {
+            c = index(line, "//")
+            if (c == 0) return 0
+            s = substr(line, c + 2)
+            gsub(/^[ \t]+|[ \t]+$/, "", s)
+            return s == "indirect" || substr(s, 1, 9) == "indirect;"
+          }
+          $1=="require" && $2=="(" { in_require=1; next }
+          in_require && $1==")"   { in_require=0; next }
+          $1=="require" && $2!="(" && !is_indirect($0) { print $2, $3; next }
+          in_require && !is_indirect($0) { print $1, $2 }
+        ' "$1"
+    } | sort -u
+}
+
+# go.mod paths are read NUL-separated with quoting off, so a path with spaces or non-ASCII
+# characters is processed instead of skipped. A failed git command stops the script.
+list_go_mods() {
+    local listing
+    listing=$(mktemp)
+    if ! "$@" > "$listing"; then
+        echo "Could not list files: $*" >&2
+        exit 2
+    fi
+    while IFS= read -r -d '' file; do
+        case "$file" in
+            go.mod|*/go.mod) printf '%s\0' "$file" ;;
+        esac
+    done < "$listing"
+}
+
+ALL_GO_MODS=$(mktemp)
+list_go_mods git -c core.quotepath=off ls-tree -r -z --name-only "$HEAD_SHA" > "$ALL_GO_MODS"
 INTERNAL_MODULES=""
-while IFS= read -r gomod_file; do
+while IFS= read -r -d '' gomod_file; do
     module_path=$(git show "$HEAD_SHA:$gomod_file" 2>/dev/null | awk '$1=="module" {print $2; exit}')
     if [ -n "$module_path" ]; then
         INTERNAL_MODULES="$INTERNAL_MODULES"$'\n'"$module_path"
     fi
-done < <(git ls-tree -r "$HEAD_SHA" --name-only | grep 'go\.mod$')
+done < "$ALL_GO_MODS"
 INTERNAL_MODULES=$(echo "$INTERNAL_MODULES" | sed '/^$/d')
 
 if [ -n "$INTERNAL_MODULES" ]; then
@@ -132,15 +200,20 @@ if [ -n "$INTERNAL_MODULES" ]; then
     echo ""
 fi
 
-CHANGED_GO_MODS=$(git diff --name-only "$BASE_SHA" "$HEAD_SHA" | grep 'go.mod$' || true)
+CHANGED_GO_MOD_LIST=$(mktemp)
+list_go_mods git -c core.quotepath=off diff --name-only -z "$BASE_SHA" "$HEAD_SHA" > "$CHANGED_GO_MOD_LIST"
+CHANGED_GO_MODS=()
+while IFS= read -r -d '' gomod_file; do
+    CHANGED_GO_MODS+=("$gomod_file")
+done < "$CHANGED_GO_MOD_LIST"
 
-if [ -z "$CHANGED_GO_MODS" ]; then
+if [ "${#CHANGED_GO_MODS[@]}" -eq 0 ]; then
     echo "No go.mod files were modified"
     exit 0
 fi
 
 echo "Changed go.mod files:"
-echo "$CHANGED_GO_MODS"
+printf '%s\n' "${CHANGED_GO_MODS[@]}"
 echo ""
 
 : > /tmp/new_deps.txt
@@ -149,38 +222,23 @@ echo ""
 : > /tmp/validated_deps.txt
 : > /tmp/all_deps_status.txt
 
-for GO_MOD in $CHANGED_GO_MODS; do
+for GO_MOD in "${CHANGED_GO_MODS[@]}"; do
     echo "Processing: $GO_MOD"
     echo "----------------------------------------"
 
     git show "$BASE_SHA:$GO_MOD" > /tmp/go.mod.old 2>/dev/null || touch /tmp/go.mod.old
     git show "$HEAD_SHA:$GO_MOD" > /tmp/go.mod.new 2>/dev/null || continue
 
-    awk '
-      $1=="require" && $2=="(" { in_require=1; next }
-      in_require && $1==")"   { in_require=0; next }
-      $1=="require" && $2!="(" && $0 !~ /\/\/ indirect/ { print $2, $3; next }
-      in_require && $0 !~ /\/\/ indirect/ { print $1, $2 }
-    ' /tmp/go.mod.old | sort > /tmp/deps.old
+    extract_deps /tmp/go.mod.old > /tmp/deps.old
+    extract_deps /tmp/go.mod.new > /tmp/deps.new
 
-    awk '
-      $1=="require" && $2=="(" { in_require=1; next }
-      in_require && $1==")"   { in_require=0; next }
-      $1=="require" && $2!="(" && $0 !~ /\/\/ indirect/ { print $2, $3; next }
-      in_require && $0 !~ /\/\/ indirect/ { print $1, $2 }
-    ' /tmp/go.mod.new | sort > /tmp/deps.new
+    # Pairs that are new in this go.mod. A module that wasn't used at all before is new; a new
+    # version of a module that was already used is an update.
+    comm -13 /tmp/deps.old /tmp/deps.new > /tmp/deps.changed
+    awk 'FILENAME == ARGV[1] {old[$1]=1; next} !($1 in old)' /tmp/deps.old /tmp/deps.changed > /tmp/deps.added
+    awk 'FILENAME == ARGV[1] {old[$1]=1; next} ($1 in old)' /tmp/deps.old /tmp/deps.changed > /tmp/deps.updated
 
-    NEW_DEPS=$(comm -13 \
-      <(awk '{print $1}' /tmp/deps.old | sort -u) \
-      <(awk '{print $1}' /tmp/deps.new | sort -u))
-
-    UPDATED_DEPS=$(comm -12 \
-      <(awk '{print $1}' /tmp/deps.old | sort -u) \
-      <(awk '{print $1}' /tmp/deps.new | sort -u))
-
-    for MODULE in $NEW_DEPS; do
-        VERSION=$(awk -v module="$MODULE" '$1==module {print $2; exit}' /tmp/deps.new)
-
+    while read -r MODULE VERSION <&3; do
         if [ -n "$INTERNAL_MODULES" ] && printf '%s\n' "$INTERNAL_MODULES" | grep -Fxq "$MODULE"; then
             echo "SKIPPED (internal): $MODULE $VERSION"
             echo "SKIPPED|$MODULE|$VERSION|Internal module from same repository" >> /tmp/all_deps_status.txt
@@ -231,11 +289,10 @@ for GO_MOD in $CHANGED_GO_MODS; do
                 echo "UNAPPROVED|$MODULE|$VERSION|Version constraint not met - approved versions: [$CONSTRAINTS_LIST]" >> /tmp/all_deps_status.txt
             fi
         fi
-    done
+    done 3< /tmp/deps.added
 
-    for MODULE in $UPDATED_DEPS; do
-        OLD_VERSION=$(awk -v module="$MODULE" '$1==module {print $2; exit}' /tmp/deps.old)
-        NEW_VERSION=$(awk -v module="$MODULE" '$1==module {print $2; exit}' /tmp/deps.new)
+    while read -r MODULE NEW_VERSION <&3; do
+        OLD_VERSION=$(awk -v module="$MODULE" '$1==module {printf "%s%s", sep, $2; sep=", "}' /tmp/deps.old)
 
         if [ "$OLD_VERSION" != "$NEW_VERSION" ]; then
             if [ -n "$INTERNAL_MODULES" ] && printf '%s\n' "$INTERNAL_MODULES" | grep -Fxq "$MODULE"; then
@@ -289,7 +346,7 @@ for GO_MOD in $CHANGED_GO_MODS; do
                 fi
             fi
         fi
-    done
+    done 3< /tmp/deps.updated
 
     echo ""
 done
