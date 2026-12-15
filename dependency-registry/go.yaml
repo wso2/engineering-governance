@@ -456,6 +456,12 @@ dependencies:
         allowed_scopes:
           - "*"
 
+  - module: gorm.io/driver/sqlserver
+    versions:
+      - version: ">=v1.6.3"
+        allowed_scopes:
+          - agent-manager
+
   - module: github.com/cucumber/godog
     versions:
       - version: ">=v0.15.0"
