@@ -468,6 +468,24 @@ dependencies:
         allowed_scopes:
           - agent-manager
 
+  - module: gorm.io/gorm
+    versions:
+      - version: ">=v1.31.0"
+        allowed_scopes:
+          - agent-manager
+
+  - module: gorm.io/driver/postgres
+    versions:
+      - version: ">=v1.6.0"
+        allowed_scopes:
+          - agent-manager
+
+  - module: github.com/go-gormigrate/gormigrate/v2
+    versions:
+      - version: ">=v2.1.5"
+        allowed_scopes:
+          - agent-manager
+
   - module: github.com/cucumber/godog
     versions:
       - version: ">=v0.15.0"
