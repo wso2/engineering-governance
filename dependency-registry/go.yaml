@@ -1,4 +1,5 @@
 # yaml-language-server: $schema=./schema.yaml
+# Dummy test change — no functional impact.
 language: go
 dependencies:
   - module: golang.org/x/crypto
