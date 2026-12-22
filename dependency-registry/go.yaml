@@ -1,7 +1,12 @@
 # yaml-language-server: $schema=./schema.yaml
-# Dummy test change — no functional impact.
 language: go
 dependencies:
+  - module: github.com/google/uuid
+    versions:
+      - version: ">=v1.6.0"
+        allowed_scopes:
+          - "*"
+
   - module: golang.org/x/crypto
     versions:
       - version: ">=v0.31.0"
